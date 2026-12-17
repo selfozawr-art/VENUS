@@ -1,0 +1,169 @@
+name: VENUS 0.3 - GLB Compatibility
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/venus-0.3.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v4
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Prepare VENUS 0.3
+        run: |
+          unzip -q VENUS_0.2_Android_CI.zip -d project
+          cat > venus_import03.js <<'VENUS_EOF'
+          /* VENUS 0.3 compatibility importer. No external network dependencies. */
+          (function(root){
+          'use strict';
+          const MAX=70*1024*1024, LIMIT=150000, IMAGE=5e6;
+          const fail=s=>{throw Error(s)};
+          const ident=()=>[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1];
+          function mulm(a,b){let c=Array(16).fill(0);for(let j=0;j<4;j++)for(let i=0;i<4;i++)for(let k=0;k<4;k++)c[j*4+i]+=a[k*4+i]*b[j*4+k];return c}
+          function matrix(n){if(n.matrix)return n.matrix;let [x,y,z,w]=n.rotation||[0,0,0,1],[a,b,c]=n.scale||[1,1,1],p=n.translation||[0,0,0];return [(1-2*y*y-2*z*z)*a,(2*x*y+2*w*z)*a,(2*x*z-2*w*y)*a,0,(2*x*y-2*w*z)*b,(1-2*x*x-2*z*z)*b,(2*y*z+2*w*x)*b,0,(2*x*z+2*w*y)*c,(2*y*z-2*w*x)*c,(1-2*x*x-2*y*y)*c,0,...p,1]}
+          function decode(ab){if(ab.byteLength>MAX)fail('Файл превышает 70 МиБ');let d=new DataView(ab);if(d.byteLength<20||d.getUint32(0,true)!==0x46546c67||d.getUint32(4,true)!==2||d.getUint32(8,true)!==d.byteLength)fail('Нужен корректный GLB 2.0');let g,bin;
+          for(let o=12;o+8<=d.byteLength;){let len=d.getUint32(o,true),t=d.getUint32(o+4,true);o+=8;if(len>d.byteLength-o)fail('Повреждённый блок GLB');if(t===0x4e4f534a)g=JSON.parse(new TextDecoder().decode(new Uint8Array(ab,o,len)).replace(/\0+$/,''));if(t===0x004e4942)bin=new Uint8Array(ab,o,len);o+=len}
+          if(!g||!bin)fail('Нет встроенных JSON/BIN данных');const bd=new DataView(bin.buffer,bin.byteOffset,bin.byteLength),warn=new Set(),cache=new Map();let totalV=0,totalF=0,out=[];
+          const types={SCALAR:1,VEC2:2,VEC3:3,VEC4:4};const sz={5120:1,5121:1,5122:2,5123:2,5125:4,5126:4},get={5120:'getInt8',5121:'getUint8',5122:'getInt16',5123:'getUint16',5125:'getUint32',5126:'getFloat32'},norm={5120:127,5121:255,5122:32767,5123:65535,5125:4294967295};
+          function view(i){let v=g.bufferViews?.[i];if(!v||v.buffer!==0)fail('Внешний или отсутствующий буфер');if(v.extensions?.EXT_meshopt_compression)fail('Meshopt: нужен несжатый GLB');let start=v.byteOffset||0,end=start+v.byteLength;if(!Number.isSafeInteger(start)||!Number.isSafeInteger(end)||start<0||end>bin.length||end<start)fail('Буфер за границами файла');return {start,end,stride:v.byteStride||0}}
+          function readRows(vi,offset,count,n,ct,normalized=false,packed=false){let v=view(vi),s=sz[ct],fn=get[ct];if(!s||!fn)fail('Неизвестный тип компонента');let st=packed?n*s:v.stride||n*s,base=v.start+(offset||0);if(!Number.isSafeInteger(base)||base<v.start||!Number.isSafeInteger(st)||st<n*s||(count&&base+(count-1)*st+n*s>v.end))fail('Некорректный диапазон вершин');return Array.from({length:count},(_,i)=>Array.from({length:n},(_,j)=>{let x=bd[fn](base+i*st+j*s,true);return normalized&&norm[ct]?Math.max(-1,x/norm[ct]):x}))}
+          function acc(i){let a=g.accessors?.[i],n=types[a?.type];if(!a||!n||!Number.isInteger(a.count)||a.count<0||a.count>LIMIT*3)fail('Недопустимый размер или формат accessor');let data=a.bufferView===undefined?Array.from({length:a.count},()=>Array(n).fill(0)):readRows(a.bufferView,a.byteOffset,a.count,n,a.componentType,a.normalized);if(a.sparse){let q=a.sparse;if(!Number.isInteger(q.count)||q.count<0||q.count>a.count||![5121,5123,5125].includes(q.indices.componentType))fail('Некорректный sparse accessor');let ix=readRows(q.indices.bufferView,q.indices.byteOffset,q.count,1,q.indices.componentType,false,true),vs=readRows(q.values.bufferView,q.values.byteOffset,q.count,n,a.componentType,a.normalized,true);for(let k=0;k<ix.length;k++){let j=ix[k][0];if(j<0||j>=data.length)fail('Sparse индекс вне диапазона');data[j]=vs[k]}}return data}
+          function texture(mat){let t=g.textures?.[mat?.pbrMetallicRoughness?.baseColorTexture?.index];if(!t)return '';let id=t.source??t.extensions?.EXT_texture_webp?.source;if(cache.has(id))return cache.get(id);let im=g.images?.[id],s='';if(im?.uri?.startsWith('data:image/')&&im.uri.length<IMAGE*1.4)s=im.uri;else if(im?.bufferView!==undefined&&['image/png','image/jpeg','image/webp'].includes(im.mimeType)){let v=view(im.bufferView);if(v.end-v.start<=IMAGE){let b=bin.subarray(v.start,v.end),str='';for(let i=0;i<b.length;i+=8192)str+=String.fromCharCode(...b.subarray(i,i+8192));s='data:'+im.mimeType+';base64,'+btoa(str)}}if(!s)warn.add('Некоторые текстуры недоступны (формат или размер)');cache.set(id,s);return s}
+          function visit(i,parent,path){if(path.includes(i)||path.length>100)fail('Цикл или слишком глубокая иерархия');let n=g.nodes?.[i];if(!n)fail('Неизвестный узел');let m=mulm(parent,matrix(n));for(let pr of g.meshes?.[n.mesh]?.primitives||[]){if(pr.extensions?.KHR_draco_mesh_compression){warn.add('Draco не поддерживается');continue}let mode=pr.mode??4;if(![4,5,6].includes(mode)){warn.add('Линии и точки пропущены');continue}if(pr.attributes?.POSITION===undefined)continue;let p=acc(pr.attributes.POSITION);totalV+=p.length;if(totalV>LIMIT)fail('Больше 150 000 вершин: упрости модель для мобильной альфы');p=p.map(([x,y,z])=>[m[0]*x+m[4]*y+m[8]*z+m[12],m[1]*x+m[5]*y+m[9]*z+m[13],m[2]*x+m[6]*y+m[10]*z+m[14]]);if(!p.every(v=>v.every(Number.isFinite)))fail('Некорректные координаты');let ix=pr.indices===undefined?p.map((_,i)=>i):acc(pr.indices).map(v=>v[0]);let uv=pr.attributes.TEXCOORD_0===undefined?null:acc(pr.attributes.TEXCOORD_0);if(uv&&uv.length!==p.length)fail('Некорректные UV');let f=[];function face(a,b,c){if([a,b,c].some(i=>!Number.isInteger(i)||i<0||i>=p.length))fail('Индекс вершины вне диапазона');if(a===b||a===c||b===c)return;if(++totalF>LIMIT)fail('Больше 150 000 треугольников: упрости модель');f.push([a,b,c])}if(mode===4)for(let k=0;k+2<ix.length;k+=3)face(ix[k],ix[k+1],ix[k+2]);else if(mode===5)for(let k=2;k<ix.length;k++)face(ix[k-2+(k%2)],ix[k-1-(k%2)],ix[k]);else for(let k=2;k<ix.length;k++)face(ix[0],ix[k-1],ix[k]);if(!f.length)continue;let mat=g.materials?.[pr.material],c=mat?.pbrMetallicRoughness?.baseColorFactor||[1,1,1,1],color='#'+c.slice(0,3).map(v=>Math.round(Math.max(0,Math.min(1,v))*255).toString(16).padStart(2,'0')).join('');out.push({id:out.length+1,type:'mesh',name:String(n.name||'Меш').slice(0,80),p:[0,0,0],r:[0,0,0],s:[1,1,1],v:p,f,uv:uv?f.map(q=>q.map(j=>uv[j])):null,color,texture:texture(mat),pattern:'',parent:null,keys:{},collision:true,walkable:!!n.extras?.walkable});if(out.length>1000)fail('Слишком много объектов')}
+          for(let j of n.children||[])visit(j,m,[...path,i])}
+          let roots=g.scenes?.[g.scene??0]?.nodes;if(!roots){let kids=new Set((g.nodes||[]).flatMap(n=>n.children||[]));roots=(g.nodes||[]).map((_,i)=>i).filter(i=>!kids.has(i))}for(let i of roots)visit(i,ident(),[]);if(!out.length)fail([...warn].join('; ')||'Нет поддерживаемой геометрии');if(g.skins?.length)warn.add('Скелет не привязан');if(g.animations?.length)warn.add('Анимации пока не импортируются');return {objects:out,vertices:totalV,faces:totalF,warnings:[...warn]}}
+          root.VenusImport03={decode,MAX};
+          })(globalThis);
+          VENUS_EOF
+          cat > venus_import_ui03.js <<'VENUS_EOF'
+          (function(){
+          'use strict';
+          let busy=false,picking=false;const wait=()=>new Promise(r=>setTimeout(r,0));
+          const status=document.createElement('div');status.id='importStatus03';status.setAttribute('role','status');status.textContent='GLB: готов к загрузке';document.querySelector('header').after(status);
+          function report(s){status.textContent=s;msg(s)}
+          function apply(ab){const result=VenusImport03.decode(ab);let lo=[Infinity,Infinity,Infinity],hi=[-Infinity,-Infinity,-Infinity];for(const o of result.objects)for(const v of o.v)for(let k=0;k<3;k++){lo[k]=Math.min(lo[k],v[k]);hi[k]=Math.max(hi[k],v[k])}let old={objs,sel,next,frame,mode,target,dist,hist,redo};stop();try{objs=result.objects;next=objs.length+1;sel=null;frame=0;mode='mesh';target=lo.map((x,k)=>(x+hi[k])/2);dist=clamp(Math.hypot(...hi.map((x,k)=>x-lo[k]))*1.7,1,150);hist=[];redo=[];update();}catch(e){({objs,sel,next,frame,mode,target,dist,hist,redo}=old);try{update()}catch{}throw e}report('GLB: '+result.vertices+' вершин, '+result.faces+' треугольников. '+result.warnings.join(' · '));}
+          async function fromFile(f){if(!f||busy)return;busy=true;try{report('Чтение '+f.name+'…');if(f.size>VenusImport03.MAX)throw Error('Файл больше 70 МиБ');await wait();const ab=await f.arrayBuffer();report('Проверка геометрии…');await wait();apply(ab)}catch(e){report('Ошибка GLB: '+e.message)}finally{busy=false;}}
+          window.venusNativeImportError03=s=>{busy=false;picking=false;report('Импорт: '+s)};
+          window.venusNativeImportReady03=async()=>{if(busy)return;picking=false;busy=true;try{let n=VenusAndroid.importSize();if(n<=0||n>VenusImport03.MAX)throw Error('Недопустимый размер файла');report('Чтение GLB…');let bytes=new Uint8Array(n);for(let p=0;p<n;p+=262144){let chunk=atob(VenusAndroid.importChunk(p,Math.min(n-p,262144)));if(chunk.length!==Math.min(n-p,262144))throw Error('Неполное чтение');for(let j=0;j<chunk.length;j++)bytes[p+j]=chunk.charCodeAt(j);if(p%2097152===0){report('Чтение GLB: '+Math.floor(100*p/n)+'%');await wait()}}report('Проверка геометрии…');await wait();apply(bytes.buffer)}catch(e){report('Ошибка GLB: '+e.message)}finally{try{VenusAndroid.finishImport()}catch{}busy=false}};
+          $('import').onclick=()=>{if(busy||picking)return;report('Выбери файл .glb');if(window.VenusAndroid&&typeof VenusAndroid.pickGLB==='function'){picking=true;VenusAndroid.pickGLB();}else $('gfile').click()};$('gfile').onchange=e=>{fromFile(e.target.files[0]);e.target.value=''};
+          const b=document.createElement('button');b.textContent='Импорт GLB';b.onclick=()=>$('import').click();document.querySelector('header').append(b);
+          const css=document.createElement('style');css.textContent='#importStatus03{padding:3px 8px;color:#e7b96e;font-size:11px;overflow-wrap:anywhere}header{gap:6px;padding:4px 8px}header button{min-height:26px;padding:3px 8px;font-size:12px} @media(orientation:landscape) and (max-height:500px){.work{min-height:0;grid-template-columns:minmax(0,1fr) 220px}.view,.side{height:42vh;min-height:140px;max-height:42vh}.bar{padding:3px 5px;gap:3px}.bar button{font-size:11px;min-height:25px;padding:3px 5px}.timeline{padding:2px 6px}.timeline .row{margin:2px 0}}';document.head.append(css);
+          })();
+          VENUS_EOF
+          cat > venus_import03_test.js <<'VENUS_EOF'
+          require('./venus_import03.js');const assert=require('node:assert/strict');const D=globalThis.VenusImport03.decode;
+          function make(g,b){let j=Buffer.from(JSON.stringify(g)),jp=(4-j.length%4)%4,bp=(4-b.length%4)%4,total=12+8+j.length+jp+8+b.length+bp,buf=Buffer.alloc(total);buf.writeUInt32LE(0x46546c67,0);buf.writeUInt32LE(2,4);buf.writeUInt32LE(total,8);buf.writeUInt32LE(j.length+jp,12);buf.writeUInt32LE(0x4e4f534a,16);j.copy(buf,20);buf.fill(32,20+j.length,20+j.length+jp);let o=20+j.length+jp;buf.writeUInt32LE(b.length+bp,o);buf.writeUInt32LE(0x004e4942,o+4);b.copy(buf,o+8);return buf.buffer.slice(buf.byteOffset,buf.byteOffset+buf.length)}
+          function base(){let b=Buffer.alloc(56);[0,0,0,1,0,0,0,1,0,1,1,0].forEach((x,i)=>b.writeFloatLE(x,i*4));[0,1,2,3].forEach((x,i)=>b.writeUInt16LE(x,48+i*2));let g={asset:{version:'2.0'},buffers:[{byteLength:b.length}],bufferViews:[{buffer:0,byteLength:48},{buffer:0,byteOffset:48,byteLength:8}],accessors:[{bufferView:0,componentType:5126,count:4,type:'VEC3'},{bufferView:1,componentType:5123,count:4,type:'SCALAR'}],meshes:[{primitives:[{attributes:{POSITION:0},indices:1,mode:5}]}],nodes:[{mesh:0,translation:[2,0,0]}],scenes:[{nodes:[0]}]};return {g,b}}
+          let {g,b}=base(),r=D(make(g,b));assert.deepEqual(r.objects[0].f,[[0,1,2],[2,1,3]]);assert.deepEqual(r.objects[0].v[0],[2,0,0]);
+          g.meshes[0].primitives[0].mode=6;r=D(make(g,b));assert.deepEqual(r.objects[0].f,[[0,1,2],[0,2,3]]);
+          g.meshes[0].primitives[0].mode=4;g.accessors[1].count=3;g.animations=[{}];g.skins=[{}];r=D(make(g,b));assert.equal(r.faces,1);assert.equal(r.warnings.length,2);
+          g.meshes[0].primitives[0].extensions={KHR_draco_mesh_compression:{}};assert.throws(()=>D(make(g,b)),/Draco/);assert.throws(()=>D(new ArrayBuffer(10)),/GLB/);
+          ({g,b}=base());b.writeUInt16LE(99,48);assert.throws(()=>D(make(g,b)),/Индекс/);
+          ({g,b}=base());g.accessors[0].sparse={count:1,indices:{bufferView:1,byteOffset:2,componentType:5123},values:{bufferView:0,byteOffset:24}};r=D(make(g,b));assert.deepEqual(r.objects[0].v[1],[2,1,0]);
+          console.log('GLB tests passed: indexed strip, fan, triangles, translation, sparse, malformed input, unsupported compression, warnings');
+          VENUS_EOF
+          cat > venus-physics.js <<'VENUS_EOF'
+          /* VENUS 0.3 physics laboratory: position-based articulated particle prototype. */
+          (function(root){
+          'use strict';
+          const DT=1/120, R=.075;
+          const names=['pelvis','chest','head','lShoulder','lElbow','lHand','rShoulder','rElbow','rHand','lHip','lKnee','lFoot','rHip','rKnee','rFoot'];
+          const rest=[[0,1.03,0],[0,1.48,0],[0,1.83,0],[-.29,1.48,0],[-.43,1.19,0],[-.48,.91,0],[.29,1.48,0],[.43,1.19,0],[.48,.91,0],[-.15,1.03,0],[-.15,.56,.045],[-.15,.10,.02],[.15,1.03,0],[.15,.56,.045],[.15,.10,.02]];
+          const limbs=[[0,1],[1,2],[1,3],[3,4],[4,5],[1,6],[6,7],[7,8],[0,9],[9,10],[10,11],[0,12],[12,13],[13,14]];
+          const braces=[[3,6],[9,12],[3,0],[6,0],[9,1],[12,1]];
+          const dist=(a,b)=>Math.hypot(a[0]-b[0],a[1]-b[1],a[2]-b[2]);
+          function make(){return {p:rest.map(x=>x.slice()),prev:rest.map(x=>x.slice()),active:true,walk:false,time:0,links:limbs.concat(braces).map(([a,b])=>({a,b,len:dist(rest[a],rest[b])}))};}
+          function target(i,t,walk){const p=rest[i].slice();if(walk){let phase=t*2*Math.PI*1.1;const left=Math.sin(phase),right=-left;let s=i>=9&&i<=11?left:i>=12?right:i>=3&&i<=5?-left:i>=6&&i<=8?-right:0;if(i===10||i===13){p[2]+=.13*s;p[1]+=.035*Math.max(0,s);}if(i===11||i===14){p[2]+=.27*s;p[1]+=.15*Math.max(0,s);}if(i===4||i===7)p[2]+=.13*s;if(i===5||i===8)p[2]+=.25*s;if(i===0||i===1||i===2)p[1]+=.025*Math.sin(phase*2);}return p;}
+          function step(s,dt=DT){s.time+=dt;for(let i=0;i<s.p.length;i++){const p=s.p[i],prev=s.prev[i],goal=target(i,s.time,s.walk);for(let k=0;k<3;k++){const old=p[k];let acc=k===1?-9.81:0;if(s.active){const v=(p[k]-prev[k])/dt;acc+=110*(goal[k]-p[k])-10*v;if(k===1)acc+=9.81;}p[k]+=(p[k]-prev[k])*.985+acc*dt*dt;prev[k]=old;}}
+          for(let iter=0;iter<12;iter++){for(const {a,b,len} of s.links){const p=s.p[a],q=s.p[b],d=dist(p,q);if(d<1e-8)continue;const f=(d-len)/d*.5;for(let k=0;k<3;k++){const c=(q[k]-p[k])*f;p[k]+=c;q[k]-=c;}}for(let i=0;i<s.p.length;i++){const p=s.p[i];if(p[1]<R){p[1]=R;s.prev[i][1]=R;for(const k of [0,2])s.prev[i][k]+=(p[k]-s.prev[i][k])*.25;}}}}
+          root.VenusPhysics={make,step,rest,limbs,DT,dist};
+          if(typeof document==='undefined')return;
+          const css=document.createElement('style');css.textContent=`#vphys-open{position:fixed;right:8px;top:6px;z-index:90;background:#665132;color:#fff;padding:5px 9px;font-size:12px}#vphys{position:fixed;inset:0;z-index:9999;background:#171e27;color:#e5e8ec;display:flex;flex-direction:column;overflow:hidden;font:14px system-ui,sans-serif}#vphys[hidden]{display:none!important}#vphys .vbar{display:flex;align-items:center;gap:5px;flex-wrap:wrap;padding:6px;background:#242b35}#vphys button{min-height:36px;padding:5px 9px;background:#303a47;color:#fff;border:1px solid #526174;border-radius:6px}#vphys button.on{background:#665132;border-color:#d7b16d}#vphys canvas{display:block;width:100%;height:100%;min-height:0;flex:1;touch-action:none}#vphys .vinfo{padding:4px 8px;font-size:11px;color:#aebdcb}`;document.head.append(css);
+          const open=document.createElement('button');open.id='vphys-open';open.textContent='ФИЗИКА';document.body.append(open);
+          const pane=document.createElement('section');pane.id='vphys';pane.hidden=true;pane.innerHTML='<div class="vbar"><b style="color:#e7b96e">VENUS 0.3 / PHYSICS LAB</b><button data-v="active">Active</button><button data-v="passive">Ragdoll</button><button data-v="walk">Шаг</button><button data-v="pause">Пауза</button><button data-v="reset">Сброс</button><button data-v="close">Редактор</button></div><canvas></canvas><div class="vinfo">Тестовый скелет · PBD · 120 Гц · вращение пальцем. Модель Сейджа пока не привязана.</div>';document.body.append(pane);
+          const canvas=pane.querySelector('canvas'),ctx=canvas.getContext('2d');let sim=make(),paused=false,raf=0,last=0,accum=0,yaw=.52,pitch=.16,drag=null;
+          function sync(){for(const b of pane.querySelectorAll('button')){const v=b.dataset.v;b.classList.toggle('on',v==='active'&&sim.active||v==='passive'&&!sim.active||v==='walk'&&sim.walk||v==='pause'&&paused);if(v==='pause')b.textContent=paused?'Пуск':'Пауза';}}
+          function draw(){const r=canvas.getBoundingClientRect(),d=Math.min(2,window.devicePixelRatio||1),w=Math.max(1,r.width),h=Math.max(1,r.height);if(canvas.width!==Math.round(w*d)||canvas.height!==Math.round(h*d)){canvas.width=Math.round(w*d);canvas.height=Math.round(h*d);}ctx.setTransform(d,0,0,d,0,0);ctx.fillStyle='#171e27';ctx.fillRect(0,0,w,h);const scale=Math.min(w*.28,h*.43),cy=h*.88;function project([x,y,z]){const X=x*Math.cos(yaw)-z*Math.sin(yaw),Z=x*Math.sin(yaw)+z*Math.cos(yaw);return [w/2+X*scale,cy-y*scale+Z*Math.sin(pitch)*scale,Z];}function line(a,b,color,width){ctx.strokeStyle=color;ctx.lineWidth=width;ctx.lineCap='round';ctx.beginPath();ctx.moveTo(a[0],a[1]);ctx.lineTo(b[0],b[1]);ctx.stroke();}for(let n=-8;n<=8;n++){line(project([n*.25,0,-2]),project([n*.25,0,2]),n?'#2c3947':'#42667b',1);line(project([-2,0,n*.25]),project([2,0,n*.25]),n?'#2c3947':'#42667b',1);}const p=sim.p.map(project);for(const [a,b] of limbs.slice().sort((l,m)=>(p[l[0]][2]+p[l[1]][2])-(p[m[0]][2]+p[m[1]][2]))){line(p[a],p[b],'#98774a',Math.max(5,scale*.105));line(p[a],p[b],'#e0bb78',Math.max(2,scale*.052));}for(let i=0;i<p.length;i++){ctx.fillStyle=i===2?'#e0bb78':'#75d6b9';ctx.beginPath();ctx.arc(p[i][0],p[i][1],Math.max(3,scale*(i===2?.105:.029)),0,Math.PI*2);ctx.fill();}ctx.fillStyle='#d7e3ed';ctx.font='12px system-ui';ctx.fillText(sim.active?(sim.walk?'ACTIVE / шаг на месте':'ACTIVE / возврат к позе'):'PASSIVE / свободная физика',10,18);}
+          function tick(t){if(pane.hidden)return;if(!last)last=t;const elapsed=Math.min(.05,(t-last)/1000);last=t;if(!paused){accum+=elapsed;while(accum>=DT){step(sim);accum-=DT;}}draw();raf=requestAnimationFrame(tick);}
+          open.onclick=()=>{if(!pane.hidden)return;pane.hidden=false;last=0;accum=0;sync();raf=requestAnimationFrame(tick);};
+          pane.addEventListener('click',e=>{const v=e.target.dataset.v;if(!v)return;if(v==='close'){pane.hidden=true;cancelAnimationFrame(raf);last=0;drag=null;return;}if(v==='active')sim.active=true;if(v==='passive'){sim.active=false;sim.walk=false;sim.prev[2][0]-=.02;}if(v==='walk'){sim.active=true;sim.walk=!sim.walk;}if(v==='pause')paused=!paused;if(v==='reset'){sim=make();paused=false;accum=0;}sync();draw();});
+          canvas.addEventListener('pointerdown',e=>{drag=[e.clientX,e.clientY];canvas.setPointerCapture(e.pointerId);});canvas.addEventListener('pointermove',e=>{if(!drag)return;yaw+=(e.clientX-drag[0])*.008;pitch=Math.max(-.1,Math.min(1.1,pitch+(e.clientY-drag[1])*.005));drag=[e.clientX,e.clientY];draw();});for(const type of ['pointerup','pointercancel'])canvas.addEventListener(type,()=>{drag=null;});
+          })(globalThis);
+          VENUS_EOF
+          cat > venus_patch03.py <<'VENUS_EOF'
+          from pathlib import Path
+          import re
+          p=Path('project/app/src/main/assets/index.html')
+          s=p.read_text(encoding='utf-8')
+          assert 'function decodeGLB(' in s and '</body>' in s
+          s=s.replace('VENUS Editor 0.2','VENUS Editor 0.3').replace('0.2 · WORLD & MODEL WORKSHOP','0.3 · GLB COMPATIBILITY').replace('VENUS Editor 0.2','VENUS Editor 0.3')
+          s=s.replace('Импорт GLB: простые треугольные меши и базовые встроенные текстуры;','Импорт GLB: треугольники, полосы, веера, sparse accessors и базовые встроенные текстуры; Draco и Meshopt пока не поддерживаются;')
+          s=s.replace('</body>', '<script src="venus_import03.js"></script><script src="venus_import_ui03.js"></script><script src="venus-physics.js"></script></body>')
+          # Inline scripts: Android WebView forbids file access and external network.
+          for f in ['venus_import03.js','venus_import_ui03.js','venus-physics.js']:
+              s=s.replace(f'<script src="{f}"></script>', '<script>\n'+Path(f).read_text(encoding='utf-8')+'\n</script>')
+          s=s.replace('</body>', '<script>document.querySelector("header").append(document.getElementById("vphys-open"));document.getElementById("vphys-open").style.position="static";</script></body>')
+          p.write_text(s,encoding='utf-8')
+          p=Path('project/app/build.gradle');s=p.read_text();s,n=re.subn(r"applicationId\s+'[^']+'", "applicationId 'org.venus.editor.v03'",s,count=1);assert n==1;s=s.replace('versionCode 2','versionCode 3').replace("versionName '0.2-alpha'","versionName '0.3-alpha'");p.write_text(s)
+          p=Path('project/app/src/main/AndroidManifest.xml');s=p.read_text();s=s.replace('android:label="VENUS"','android:label="VENUS 0.3"');p.write_text(s)
+          p=Path('project/app/src/main/java/org/venus/editor/MainActivity.java');s=p.read_text();assert 'private byte[] pendingSave;' in s and 'public class SaveBridge {' in s
+          s=s.replace('private byte[] pendingSave;', '''private byte[] pendingSave;
+              private static final int OPEN_GLB=43;
+              private volatile boolean pageReady=false;
+              private java.io.File importFile(){ return new java.io.File(getFilesDir(), "pending.glb"); }
+              private java.io.File readingFile(){return new java.io.File(getFilesDir(), "reading.glb");}
+              private void notifyGLB(){ if(pageReady && importFile().isFile()) web.evaluateJavascript("window.venusNativeImportReady03 && window.venusNativeImportReady03()",null); else if(pageReady && readingFile().isFile()){readingFile().delete();importError("Предыдущий импорт прерван. Выберите файл заново.");} }
+              private void importError(String message){ if(pageReady) web.evaluateJavascript("window.venusNativeImportError03 && window.venusNativeImportError03("+org.json.JSONObject.quote(message)+")",null); else toast(message); }
+              private void stageGLB(Uri uri){ new Thread(() -> {
+                  java.io.File tmp=new java.io.File(getFilesDir(),"pending.tmp");
+                  try (java.io.InputStream in=getContentResolver().openInputStream(uri); java.io.FileOutputStream out=new java.io.FileOutputStream(tmp)) {
+                      if(in==null)throw new java.io.IOException("Файл недоступен");
+                      byte[] b=new byte[65536];int k;long total=0;while((k=in.read(b))!=-1){total+=k;if(total>70L*1024*1024)throw new java.io.IOException("Файл больше 70 МиБ");out.write(b,0,k);}if(total<20)throw new java.io.IOException("Файл пуст или повреждён");
+                  } catch(Exception e){tmp.delete();runOnUiThread(()->importError(e.getMessage()==null?"Ошибка чтения":e.getMessage()));return;}
+                  if(!tmp.renameTo(importFile())){tmp.delete();runOnUiThread(()->importError("Не удалось сохранить временный файл"));return;}runOnUiThread(()->notifyGLB());
+              }).start(); }''')
+          s=s.replace('web.setWebViewClient(new WebViewClient() {','''web.setWebViewClient(new WebViewClient() {
+                      @Override public void onPageFinished(WebView v,String url){super.onPageFinished(v,url);if(HOME.equals(url)){pageReady=true;notifyGLB();}}''')
+          s=s.replace('public class SaveBridge {','''public class SaveBridge {
+                  @JavascriptInterface public void pickGLB(){runOnUiThread(()->{try{Intent i=new Intent(Intent.ACTION_OPEN_DOCUMENT);i.addCategory(Intent.CATEGORY_OPENABLE);i.setType("*/*");startActivityForResult(i,OPEN_GLB);}catch(Exception e){importError("Не удалось открыть выбор файла");}});}
+                  @JavascriptInterface public long importSize(){readingFile().delete();return importFile().renameTo(readingFile())?readingFile().length():0;}
+                  @JavascriptInterface public String importChunk(int offset,int count){if(offset<0||count<0||count>262144)return "";try(java.io.RandomAccessFile f=new java.io.RandomAccessFile(readingFile(),"r")){if((long)offset+count>f.length())return "";byte[] b=new byte[count];f.seek(offset);f.readFully(b);return Base64.encodeToString(b,Base64.NO_WRAP);}catch(Exception e){return "";}}
+                  @JavascriptInterface public void finishImport(){readingFile().delete();}''')
+          s=s.replace('if (request == OPEN && fileCallback != null) {','''if(request==OPEN_GLB){if(result==RESULT_OK && data!=null && data.getData()!=null)stageGLB(data.getData());else importError("Выбор отменён");return;}
+                  if (request == OPEN && fileCallback != null) {''')
+          p.write_text(s)
+          VENUS_EOF
+          node --check venus_import03.js
+          node --check venus_import_ui03.js
+          node --check venus-physics.js
+          node venus_import03_test.js
+          python3 venus_patch03.py
+          python3 - <<'CHECK_HTML' 
+          from pathlib import Path
+          import re, subprocess
+          s=Path("project/app/src/main/assets/index.html").read_text(encoding="utf-8")
+          for i,js in enumerate(re.findall(r"<script>(.*?)</script>",s,re.S)):
+              p=Path(f"check-{i}.js");p.write_text(js,encoding="utf-8");subprocess.run(["node","--check",str(p)],check=True)
+          CHECK_HTML
+      - name: Build APK
+        run: |
+          cd project
+          sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
+          gradle --no-daemon :app:assembleDebug
+          cp app/build/outputs/apk/debug/app-debug.apk ../VENUS-0.3.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VENUS-Android-0.3
+          path: VENUS-0.3.apk
+          if-no-files-found: error
